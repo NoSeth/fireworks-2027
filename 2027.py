@@ -10,19 +10,23 @@ Faithful Python recreation of the leo.code.art `2027.py` animation:
   - Animated perspective-rippled river reflection, multi-scale optical bloom,
     and ACES-inspired filmic exposure
 
-No audio, no external asset files. Requires numpy, opencv-python, and Pillow.
+Optional audio via Windows built-in MCI (`music.mp3` starting at `1:14`).
+Requires numpy, opencv-python, and Pillow (no extra audio libraries).
 
 Usage:
-    python 2027.py                          # Live real-time preview window
+    python 2027.py                          # Live real-time window + music (1:14)
     python 2027.py --hd                     # Native 1080x980 window
     python 2027.py --scale 0.8              # Custom render scale
-    python 2027.py --export out.mp4         # Export full loop as MP4
+    python 2027.py --no-music               # Run without audio
+    python 2027.py --music-start 74         # Start music at custom second
+    python 2027.py --export out.mp4         # Export full loop as MP4 (video only)
     python 2027.py --preview-frames ./out   # Render keyframe PNGs + benchmark
 """
 
 from __future__ import annotations
 
 import argparse
+import ctypes
 import math
 import os
 import sys
@@ -51,6 +55,8 @@ LOOP_DURATION = 17.80 # Seamless full-show loop duration (seconds)
 
 DEFAULT_SCALE = 0.70  # 756x686 for smooth real-time playback on desktop
 DEFAULT_FUSE_CHARS = "|!:.+'"
+DEFAULT_MUSIC_FILE = "music.mp3"
+MUSIC_START = 74.0    # 1:14 in seconds
 
 # ---------------------------------------------------------------------------
 # Color palettes (HDR linear-ish RGB tuples)
@@ -1731,12 +1737,111 @@ def fireworks(t: float) -> np.ndarray:
 # CLI: Live player, MP4 exporter, and diagnostic keyframe previewer
 # ---------------------------------------------------------------------------
 
-def run_live(scale: float, target_fps: int = 30) -> None:
+# ---------------------------------------------------------------------------
+# Lightweight Windows MCI audio player (zero extra dependencies)
+# ---------------------------------------------------------------------------
+
+class AudioPlayer:
+    """Plays MP3/WAV audio via built-in Windows winmm MCI; no-ops gracefully elsewhere."""
+
+    def __init__(self) -> None:
+        self.alias = f"fw2027_{os.getpid()}"
+        self.ready = False
+        self.muted = False
+        self.last_error = 0
+        self._winmm = ctypes.windll.winmm if sys.platform == "win32" else None
+
+    def _mci(self, command: str) -> int:
+        if self._winmm is None:
+            return -1
+        buf = ctypes.create_unicode_buffer(256)
+        err = int(self._winmm.mciSendStringW(command, buf, 255, 0))
+        self.last_error = err
+        return err
+
+    def open(self, path: str) -> bool:
+        """Open an audio file using mpegvideo MCI device and switch to milliseconds."""
+        if self._winmm is None or not path or not os.path.isfile(path):
+            return False
+        abs_path = os.path.abspath(path)
+        self.close()
+        err = self._mci(f'open "{abs_path}" type mpegvideo alias {self.alias}')
+        if err != 0:
+            return False
+        if self._mci(f"set {self.alias} time format milliseconds") != 0:
+            self.close()
+            return False
+        self.ready = True
+        return True
+
+    def _apply_volume(self) -> int:
+        if not self.ready:
+            return -1
+        vol = 0 if self.muted else 1000
+        return self._mci(f"setaudio {self.alias} volume to {vol}")
+
+    def play_from(self, start_sec: float) -> None:
+        """Restart playback from `start_sec` seconds."""
+        if not self.ready:
+            return
+        start_ms = max(0, int(round(float(start_sec) * 1000.0)))
+        self._mci(f"stop {self.alias}")
+        self._mci(f"play {self.alias} from {start_ms}")
+        self._apply_volume()
+
+    def seek_stopped(self, start_sec: float) -> int:
+        """Stop playback and seek silently to `start_sec` seconds."""
+        if not self.ready:
+            return -1
+        start_ms = max(0, int(round(float(start_sec) * 1000.0)))
+        self._mci(f"stop {self.alias}")
+        return self._mci(f"seek {self.alias} to {start_ms}")
+
+    def pause(self) -> None:
+        if self.ready:
+            self._mci(f"pause {self.alias}")
+
+    def resume(self) -> None:
+        if self.ready:
+            self._mci(f"resume {self.alias}")
+            self._apply_volume()
+
+    def toggle_mute(self) -> bool:
+        self.muted = not self.muted
+        self._apply_volume()
+        return self.muted
+
+    def close(self) -> None:
+        if self._winmm is not None:
+            self._mci(f"stop {self.alias}")
+            self._mci(f"close {self.alias}")
+        self.ready = False
+
+
+def run_live(
+    scale: float,
+    target_fps: int = 30,
+    music_path: Optional[str] = None,
+    music_start: float = MUSIC_START,
+    use_music: bool = True,
+) -> None:
     """Open an interactive real-time preview window for the looping show."""
     global _ACTIVE_SCALE
     _ACTIVE_SCALE = scale
     # Warm up cache before timing starts
     get_assets(scale)
+
+    audio = AudioPlayer()
+    if use_music:
+        candidate = music_path or os.path.join(os.path.dirname(os.path.abspath(__file__)), DEFAULT_MUSIC_FILE)
+        if os.path.isfile(candidate):
+            if audio.open(candidate):
+                mins, secs = divmod(int(round(music_start)), 60)
+                print(f"Audio loaded: {os.path.basename(candidate)} (starting at {mins}:{secs:02d})")
+            else:
+                print(f"Warning: could not open audio '{candidate}' (MCI error {audio.last_error})")
+        elif music_path is not None:
+            print(f"Warning: audio file not found: {candidate}")
 
     win_name = "Happy New Year 2027 - 2027.py"
     cv2.namedWindow(win_name, cv2.WINDOW_AUTOSIZE)
@@ -1747,12 +1852,18 @@ def run_live(scale: float, target_fps: int = 30) -> None:
     frame_interval = 1.0 / max(1, target_fps)
     shot_count = 0
 
-    print("Controls: [Space] Pause/Resume  |  [R] Restart  |  [S] Screenshot  |  [Q/Esc] Quit")
+    audio.play_from(music_start)
+    print("Controls: [Space] Pause/Resume  |  [R] Restart  |  [M] Mute  |  [S] Screenshot  |  [Q/Esc] Quit")
     try:
         while True:
             now = time.perf_counter()
             if not paused:
-                elapsed = (elapsed + (now - last_tick)) % LOOP_DURATION
+                next_elapsed = elapsed + (now - last_tick)
+                if next_elapsed >= LOOP_DURATION:
+                    elapsed = next_elapsed % LOOP_DURATION
+                    audio.play_from(music_start)
+                else:
+                    elapsed = next_elapsed
             last_tick = now
 
             frame_start = time.perf_counter()
@@ -1768,9 +1879,20 @@ def run_live(scale: float, target_fps: int = 30) -> None:
                 break
             elif key == ord(" "):
                 paused = not paused
+                if paused:
+                    audio.pause()
+                else:
+                    audio.resume()
             elif key in (ord("r"), ord("R")):
                 elapsed = 0.0
                 last_tick = time.perf_counter()
+                if paused:
+                    audio.seek_stopped(music_start)
+                else:
+                    audio.play_from(music_start)
+            elif key in (ord("m"), ord("M")):
+                muted = audio.toggle_mute()
+                print("Audio: Muted" if muted else "Audio: Unmuted")
             elif key in (ord("s"), ord("S")):
                 shot_count += 1
                 out_name = f"2027_shot_{shot_count:02d}_{elapsed:.2f}s.png"
@@ -1781,6 +1903,7 @@ def run_live(scale: float, target_fps: int = 30) -> None:
             if cv2.getWindowProperty(win_name, cv2.WND_PROP_VISIBLE) < 1:
                 break
     finally:
+        audio.close()
         cv2.destroyAllWindows()
 
 
@@ -1837,11 +1960,14 @@ def render_preview_frames(out_dir: str, scale: float) -> None:
 
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Happy New Year 2027 fireworks show (no audio).")
+    parser = argparse.ArgumentParser(description="Happy New Year 2027 fireworks show.")
     parser.add_argument("--hd", action="store_true", help="Render at native 1080x980 resolution.")
     parser.add_argument("--scale", type=float, default=None, help="Custom render scale (default: 0.70).")
     parser.add_argument("--fps", type=int, default=30, help="Target FPS for playback or --export.")
-    parser.add_argument("--export", type=str, default=None, help="Export full loop to an MP4 file.")
+    parser.add_argument("--music", type=str, default=None, help="Path to MP3/WAV track (default: music.mp3).")
+    parser.add_argument("--music-start", type=float, default=MUSIC_START, help="Audio start time in seconds (default: 74.0).")
+    parser.add_argument("--no-music", action="store_true", help="Disable audio playback.")
+    parser.add_argument("--export", type=str, default=None, help="Export full loop to an MP4 file (video only).")
     parser.add_argument("--preview-frames", type=str, default=None, help="Save keyframe PNGs and benchmark.")
     return parser.parse_args(argv)
 
@@ -1860,7 +1986,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.export:
         export_video(args.export, scale, fps=max(10, args.fps))
     else:
-        run_live(scale, target_fps=max(10, args.fps))
+        run_live(
+            scale,
+            target_fps=max(10, args.fps),
+            music_path=args.music,
+            music_start=max(0.0, float(args.music_start)),
+            use_music=not args.no_music,
+        )
     return 0
 
 
