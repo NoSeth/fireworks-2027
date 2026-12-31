@@ -533,42 +533,148 @@ def _load_font(candidates: Sequence[str], size: int) -> ImageFont.FreeTypeFont |
     return ImageFont.load_default()
 
 
+def _draw_tracked_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    tracking: float,
+    x: float,
+    y: float,
+    fill: object,
+) -> None:
+    """Draw text with uniform extra letter spacing (tracking)."""
+    if tracking <= 0.01:
+        draw.text((x, y), text, font=font, fill=fill)
+        return
+    cursor = x
+    for ch in text:
+        draw.text((cursor, y), ch, font=font, fill=fill)
+        try:
+            adv = font.getlength(ch)
+        except AttributeError:
+            bb = draw.textbbox((0, 0), ch, font=font)
+            adv = float(bb[2] - bb[0])
+        cursor += adv + tracking
+
+
+def _measure_tracked_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    tracking: float,
+) -> Tuple[float, float, float, float]:
+    """Return (width, height, x_offset, y_offset) for tracked text."""
+    if not text:
+        return (0.0, 0.0, 0.0, 0.0)
+    if tracking <= 0.01:
+        bb = draw.textbbox((0, 0), text, font=font)
+        return (float(bb[2] - bb[0]), float(bb[3] - bb[1]), float(bb[0]), float(bb[1]))
+    total_w = 0.0
+    min_y = 1e6
+    max_y = -1e6
+    for i, ch in enumerate(text):
+        bb = draw.textbbox((0, 0), ch, font=font)
+        min_y = min(min_y, bb[1])
+        max_y = max(max_y, bb[3])
+        try:
+            adv = font.getlength(ch)
+        except AttributeError:
+            adv = float(bb[2] - bb[0])
+        total_w += adv + (tracking if i < len(text) - 1 else 0.0)
+    return (total_w, max_y - min_y, 0.0, min_y)
+
+
 def _make_text_overlay(
     text: str,
-    width: int,
-    height: int,
-    center_xy: Tuple[int, int],
     font_size: int,
+    scale: float,
     bold: bool = True,
-    halo_radius: float = 4.0,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Pre-render crisp antialiased text with a subtle dark legibility halo."""
+    tracking: float = 0.0,
+    num_glints: int = 0,
+    seed: int = 2027,
+) -> Dict[str, object]:
+    """Pre-render a padded ROI with metallic gradient, multi-scale glow, and edge glints."""
     if bold:
         names = ("segoeuib.ttf", "arialbd.ttf", "calibrib.ttf", "DejaVuSans-Bold.ttf")
     else:
-        names = ("segoeui.ttf", "arial.ttf", "calibri.ttf", "DejaVuSans.ttf")
+        names = ("seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf")
     font = _load_font(names, font_size)
 
-    layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-    draw = ImageDraw.Draw(layer)
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    tx = center_xy[0] - tw / 2.0 - bbox[0]
-    ty = center_xy[1] - th / 2.0 - bbox[1]
+    tmp = Image.new("L", (8, 8), 0)
+    tdraw = ImageDraw.Draw(tmp)
+    tw, th, bx, by = _measure_tracked_text(tdraw, text, font, tracking)
 
-    # Soft dark backdrop halo keeps text legible over bright burst cores
-    shadow = Image.new("L", (width, height), 0)
-    sdraw = ImageDraw.Draw(shadow)
-    sdraw.text((tx, ty), text, font=font, fill=235)
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=halo_radius))
-    shadow_arr = np.asarray(shadow, dtype=np.float32) / 255.0
+    # Generous padding prevents clipping during elastic zoom-in, float, and outer glow
+    pad_x = max(28, int(round(tw * 0.24 + 34 * scale)))
+    pad_y = max(26, int(round(th * 0.85 + 28 * scale)))
+    rw = max(64, int(math.ceil(tw + pad_x * 2)))
+    rh = max(48, int(math.ceil(th + pad_y * 2)))
+    tx = (rw - tw) * 0.5 - bx
+    ty = (rh - th) * 0.5 - by
 
-    draw.text((tx, ty), text, font=font, fill=(255, 255, 255, 255))
-    rgba = np.asarray(layer, dtype=np.float32) / 255.0
-    rgb_arr = rgba[:, :, :3]
-    alpha_arr = rgba[:, :, 3]
-    return rgb_arr, np.stack([alpha_arr, shadow_arr], axis=-1)
+    alpha_img = Image.new("L", (rw, rh), 0)
+    adraw = ImageDraw.Draw(alpha_img)
+    _draw_tracked_text(adraw, text, font, tracking, tx, ty, fill=255)
+
+    halo_r = max(2.2, 5.2 * scale)
+    tight_r = max(1.6, 3.6 * scale)
+    wide_r = max(5.5, 13.0 * scale)
+
+    shadow_arr = np.asarray(alpha_img.filter(ImageFilter.GaussianBlur(radius=halo_r)), dtype=np.float32) / 255.0
+    glow_tight = np.asarray(alpha_img.filter(ImageFilter.GaussianBlur(radius=tight_r)), dtype=np.float32) / 255.0
+    glow_wide = np.asarray(alpha_img.filter(ImageFilter.GaussianBlur(radius=wide_r)), dtype=np.float32) / 255.0
+    alpha_arr = np.asarray(alpha_img, dtype=np.float32) / 255.0
+
+    # Pack 4 layers into one contiguous array for a single fast cv2.warpAffine call
+    layers = np.stack([alpha_arr, shadow_arr, glow_tight, glow_wide], axis=-1).astype(np.float32)
+
+    # Vertical metallic diamond-white -> warm pearl-champagne gold gradient across glyph height
+    yy = np.arange(rh, dtype=np.float32)
+    gy0 = (rh - th) * 0.5
+    gy_norm = np.clip((yy - gy0) / max(th, 1.0), 0.0, 1.0)[:, None]
+    top_col = np.array([1.00, 0.995, 0.975], dtype=np.float32)
+    mid_col = np.array([1.00, 0.965, 0.875], dtype=np.float32)
+    bot_col = np.array([0.99, 0.865, 0.625], dtype=np.float32)
+    grad_row = np.where(
+        gy_norm < 0.52,
+        top_col + (mid_col - top_col) * (gy_norm / 0.52),
+        mid_col + (bot_col - mid_col) * ((gy_norm - 0.52) / 0.48),
+    ).astype(np.float32)
+    base_rgb = np.repeat(grad_row[:, None, :], rw, axis=1)
+
+    # Normalized coordinates for silky diagonal light-sweep shimmer
+    ux = np.linspace(0.0, 1.0, rw, dtype=np.float32)[None, :]
+    uy = np.linspace(0.0, 1.0, rh, dtype=np.float32)[:, None]
+
+    # Sample bright diamond star-glint anchors along real stroke pixels of the title
+    glint_pts: List[Tuple[float, float, float, float]] = []
+    if num_glints > 0:
+        ys, xs = np.where(alpha_arr > 0.52)
+        if xs.size >= num_glints:
+            rng = np.random.default_rng(seed)
+            # Spread anchors horizontally across the entire greeting
+            order = np.argsort(xs)
+            buckets = np.array_split(order, num_glints)
+            for b_idx, bucket in enumerate(buckets):
+                if bucket.size == 0:
+                    continue
+                pick = int(bucket[rng.integers(0, bucket.size)])
+                glint_pts.append((
+                    float(xs[pick]),
+                    float(ys[pick]),
+                    float(rng.uniform(0.0, 2.0 * math.pi)),
+                    float(rng.uniform(3.2, 6.2) + (b_idx % 3) * 0.6),
+                ))
+
+    return {
+        "layers": layers,
+        "rw": rw,
+        "rh": rh,
+        "base_rgb": base_rgb,
+        "ux": ux,
+        "uy": uy,
+        "glint_pts": glint_pts,
+    }
 
 
 def _build_glyph_atlas(chars: str, size: int) -> Dict[str, np.ndarray]:
@@ -643,26 +749,23 @@ class _SceneAssets:
         self.glyph_size = max(11, int(round(17 * self.scale)))
         self.glyphs = _build_glyph_atlas(DEFAULT_FUSE_CHARS + "*", self.glyph_size)
 
-        # Pre-rendered countdown + greeting overlays
-        title_size = max(18, int(round(36 * self.scale)))
-        count_size = max(20, int(round(40 * self.scale)))
-        halo = max(2.5, 5.5 * self.scale)
-        self.text_overlays: Dict[str, Tuple[int, int, int, int, np.ndarray, np.ndarray]] = {}
-        for key, text, fsize, bold, hr in (
-            ("3", "3", count_size, True, halo),
-            ("2", "2", count_size, True, halo),
-            ("1", "1", count_size, True, halo),
-            ("title", "Mutlu Yıllar 2027", title_size, False, halo * 1.25),
-        ):
-            trgb, tmask = _make_text_overlay(text, self.w, self.h, (self.cx, self.cy), fsize, bold=bold, halo_radius=hr)
-            nz_y, nz_x = np.where((tmask[:, :, 0] > 0.002) | (tmask[:, :, 1] > 0.002))
-            y0, y1 = int(nz_y.min()), int(nz_y.max()) + 1
-            x0, x1 = int(nz_x.min()), int(nz_x.max()) + 1
-            self.text_overlays[key] = (
-                y0, y1, x0, x1,
-                trgb[y0:y1, x0:x1].copy(),
-                tmask[y0:y1, x0:x1].copy(),
-            )
+        # Pre-rendered animated countdown + greeting overlays (tight padded ROIs)
+        title_size = max(22, int(round(42 * self.scale)))
+        count_size = max(26, int(round(48 * self.scale)))
+        self.text_overlays: Dict[str, Dict[str, object]] = {
+            "3": _make_text_overlay("3", count_size, self.scale, bold=True, seed=203),
+            "2": _make_text_overlay("2", count_size, self.scale, bold=True, seed=202),
+            "1": _make_text_overlay("1", count_size, self.scale, bold=True, seed=201),
+            "title": _make_text_overlay(
+                "Mutlu Yıllar 2027",
+                title_size,
+                self.scale,
+                bold=False,
+                tracking=1.8 * self.scale,
+                num_glints=14,
+                seed=2027,
+            ),
+        }
 
         # Precompute downsampled bloom shapes
         self.w2, self.h2 = max(1, self.w // 2), max(1, self.h // 2)
@@ -1452,26 +1555,146 @@ class RiverSky:
         q_idx = cv2.convertScaleAbs(hdr, alpha=a.hdr_lut_scale)
         out = cv2.LUT(q_idx, a.tone_lut)
 
-        # Overlay razor-sharp countdown numeral or greeting inside its tight ROI only
+        self._composite_animated_text(out)
+        return out
+
+    def _draw_diamond_glint(
+        self,
+        buf: np.ndarray,
+        gx: float,
+        gy: float,
+        radius: float,
+        strength: float,
+    ) -> None:
+        """Additive-blend a crisp 4-point diamond star glint onto the float32 ROI."""
+        if strength <= 0.04 or radius < 1.5:
+            return
+        h, w = buf.shape[:2]
+        rad = int(math.ceil(radius)) + 1
+        x0, x1 = max(0, int(round(gx)) - rad), min(w, int(round(gx)) + rad + 1)
+        y0, y1 = max(0, int(round(gy)) - rad), min(h, int(round(gy)) + rad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+        dx = np.abs(xx - gx)
+        dy = np.abs(yy - gy)
+        # Tapered horizontal & vertical star rays + bright pinpoint core
+        arm_h = np.exp(-dy * 1.65) * np.clip(1.0 - dx / radius, 0.0, 1.0) ** 1.7
+        arm_v = np.exp(-dx * 1.65) * np.clip(1.0 - dy / radius, 0.0, 1.0) ** 1.7
+        core = np.exp(-(dx * dx + dy * dy) / max(radius * 0.16, 0.9))
+        flare = np.clip((arm_h * 0.85 + arm_v * 0.85 + core * 1.15) * strength, 0.0, 1.8)
+        buf[y0:y1, x0:x1, 0] += flare * 1.02
+        buf[y0:y1, x0:x1, 1] += flare * 0.96
+        buf[y0:y1, x0:x1, 2] += flare * 0.80
+
+    def _composite_animated_text(self, out: np.ndarray) -> None:
+        """Composite animated countdown or glamorous metallic greeting with shimmer & glints."""
+        a = self.assets
         if self.t < BREAK:
-            remaining = BREAK - self.t
-            key = "3" if remaining > 2.05 else ("2" if remaining > 1.05 else "1")
-            text_alpha = 1.0
+            beat_len = BREAK / 3.0
+            beat_idx = min(2, int(self.t / beat_len))
+            key = ("3", "2", "1")[beat_idx]
+            u = max(0.0, min(1.0, (self.t - beat_idx * beat_len) / beat_len))
+            anim_scale = 1.0 + 0.34 * math.exp(-u * 8.5)
+            fade_in = min(1.0, u / 0.08)
+            fade_out = 1.0 - max(0.0, (u - 0.80) / 0.20) ** 1.6
+            alpha_env = fade_in * fade_out
+            dy = -math.sin(u * math.pi * 0.5) * 3.0 * self.scale
+            glow_gain = 0.68 + 0.92 * math.exp(-u * 6.0)
+            flare = math.exp(-u * 7.0) * 0.65
+            is_title = False
+            age = u
         else:
             age = self.t - BREAK
             key = "title"
-            text_alpha = min(1.0, age / 0.14) * max(0.0, min(1.0, (LOOP_DURATION - self.t) / 0.55))
+            # Elastic pop-out synced with the opening chrysanthemum shockwave
+            reveal_scale = 0.68 + 0.32 * (1.0 - math.exp(-age * 7.5)) + 0.065 * math.exp(-age * 5.0) * math.sin(age * 11.0)
+            breath = 1.0 + 0.015 * math.sin(age * 2.2)
+            anim_scale = reveal_scale * breath
+            fade_in = min(1.0, age / 0.24)
+            fade_out = max(0.0, min(1.0, (LOOP_DURATION - self.t) / 0.65))
+            alpha_env = fade_in * fade_out
+            dy = math.sin(age * 1.65) * 2.8 * self.scale
+            flare = math.exp(-age * 3.8)
+            glow_gain = 0.78 + 0.28 * math.sin(age * 3.1) + flare * 1.25
+            is_title = True
 
-        if text_alpha > 0.005:
-            y0, y1, x0, x1, txt_rgb, txt_masks = a.text_overlays[key]
-            roi = out[y0:y1, x0:x1].astype(np.float32) * (1.0 / 255.0)
-            glyph_a = txt_masks[:, :, 0:1] * text_alpha
-            halo_a = txt_masks[:, :, 1:2] * (text_alpha * 0.62)
-            roi *= (1.0 - halo_a)
-            roi = roi * (1.0 - glyph_a) + txt_rgb * glyph_a
-            out[y0:y1, x0:x1] = np.clip(roi * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        if alpha_env <= 0.005:
+            return
 
-        return out
+        ov = a.text_overlays[key]
+        layers = ov["layers"]
+        rw, rh = int(ov["rw"]), int(ov["rh"])
+        base_rgb = ov["base_rgb"]
+
+        # Position the ROI centered on (a.cx, a.cy + dy) and clip strictly to frame bounds
+        cx_dst = float(a.cx)
+        cy_dst = float(a.cy) + dy
+        x0 = max(0, int(math.floor(cx_dst - rw * 0.5)))
+        y0 = max(0, int(math.floor(cy_dst - rh * 0.5)))
+        x1 = min(self.w, x0 + rw)
+        y1 = min(self.h, y0 + rh)
+        if x1 <= x0 or y1 <= y0:
+            return
+
+        # Single fast affine warp over all 4 packed channels (alpha, shadow, glow_tight, glow_wide)
+        mat = cv2.getRotationMatrix2D((rw * 0.5, rh * 0.5), 0.0, anim_scale)
+        warped = cv2.warpAffine(
+            layers, mat, (rw, rh),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=(0.0, 0.0, 0.0, 0.0),
+        )
+        # Keep ROI slice aligned with the screen crop
+        vw, vh = x1 - x0, y1 - y0
+        sl = warped[:vh, :vw]
+        g_alpha = sl[:, :, 0:1] * alpha_env
+        shadow_k = (0.78 + 0.16 * flare) if is_title else 0.56
+        g_shadow = sl[:, :, 1:2] * (alpha_env * shadow_k)
+        g_tight = sl[:, :, 2:3] * (alpha_env * glow_gain)
+        g_wide = sl[:, :, 3:4] * (alpha_env * glow_gain)
+
+        roi = out[y0:y1, x0:x1].astype(np.float32) * (1.0 / 255.0)
+
+        # Dark halo behind letters for sharp legibility over bright explosions
+        roi *= (1.0 - g_shadow)
+
+        # Glamorous outer champagne-gold aura + inner pearl-white glow
+        outer_tint = np.array([1.00, 0.80, 0.44], dtype=np.float32)
+        inner_tint = np.array([1.00, 0.94, 0.80], dtype=np.float32)
+        roi += g_wide * outer_tint * (0.52 if is_title else 0.40)
+        roi += g_tight * inner_tint * (0.48 if is_title else 0.42)
+
+        # Metallic vertical gradient inside the letterforms + entrance flash flare
+        fill_rgb = base_rgb[:vh, :vw].copy()
+        if flare > 0.01:
+            fill_rgb += flare * np.array([0.85, 0.80, 0.68], dtype=np.float32)
+
+        # Silky diagonal metallic light-sweep shimmer ("parıltı geçişi") every 2.2s
+        if is_title:
+            ux = ov["ux"][:, :vw]
+            uy = ov["uy"][:vh, :]
+            s_pos = ((age % 2.2) / 2.2) * 1.85 - 0.42
+            band = np.exp(-(((ux - uy * 0.28 - s_pos) / 0.085) ** 2))
+            fill_rgb += (band * 1.05)[:, :, None] * np.array([1.00, 0.99, 0.94], dtype=np.float32)
+
+        roi = roi * (1.0 - g_alpha) + np.clip(fill_rgb, 0.0, 2.0) * g_alpha
+
+        # Dancing 4-point diamond star glints anchored to actual glyph strokes
+        if is_title and alpha_env > 0.15:
+            glint_pts = ov["glint_pts"]
+            cx_l, cy_l = rw * 0.5, rh * 0.5
+            max_rad = max(6.5, 12.5 * self.scale)
+            for gx, gy, phase, freq in glint_pts:
+                tw = max(0.0, math.sin(age * freq + phase))
+                if tw < 0.42:
+                    continue
+                peak = ((tw - 0.42) / 0.58) ** 2.0
+                sx = cx_l + (gx - cx_l) * anim_scale
+                sy = cy_l + (gy - cy_l) * anim_scale
+                self._draw_diamond_glint(roi, sx, sy, max_rad * (0.55 + 0.60 * peak), peak * alpha_env * 1.35)
+
+        out[y0:y1, x0:x1] = np.clip(roi * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
 
 # Alias matching user prompt snippet
